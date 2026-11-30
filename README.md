@@ -25,6 +25,7 @@ HTTP 部署完全一致，方便本地测试与演示。
 6. **同片重报只计一次**：已发布槽位重复拉取返回 `deduplicated=true`，计数不翻倍。
 7. **分区查询**：已齐片分区照常返回按站点合并的汇总；未齐分区如实列出缺失分片；`pending-recompute` 列出待补算分片。
 8. **站点分区稳定**：`partition = md5(site) mod N`，同一站点的日志永远落入同一分区。
+9. **按作业号取消与回收**：值班员误投网关日志后，可 `POST /jobs/{id}/cancel` 取消汇总任务并清理各处副本。受理后归并端立即停止提供该作业的分区结果，并拒绝新的计算、提交、拉片、补算请求（`410 JobCancelled`）；归并端清掉旧日志切片与已拉回的 Shuffle 分片。只要向某 Map 节点发过该作业的切片分配（即便没有应答），就会清理该节点上的切片与分片；节点确认清理后写入墓碑，迟到的切片分配被拒绝，旧切片不会重新写入。取消不等待掉线节点，掉线节点经故障接口重新上线时补清；`GET /jobs/{id}/cleanup` 可查仍待清理的节点，各处都确认清空后状态才变为 `recycled`。重复取消沿用原进度。
 
 ## 目录结构
 
@@ -38,7 +39,7 @@ app/
   routers/           # FastAPI 路由
   main.py            # 角色应用工厂（docker 镜像入口）
   inprocess.py       # 单进程装配（测试/无 docker 演练）
-tests/               # pytest 端到端测试（12 个）
+tests/               # pytest 端到端测试（21 个）
 demo/drill.py        # 完整恢复演练剧本
 docker-compose.yml   # coordinator + 3 个 mapnode
 ```
@@ -85,12 +86,14 @@ pytest -q
 | GET  | `/jobs/{id}/pending-recompute` | 列出待补算分片（仍缺 + 原节点无法交付） |
 | POST | `/jobs/{id}/recover` | 触发恢复：按原切片在健康节点补算缺失分片并拉回 |
 | POST | `/jobs/{id}/slices/{slice}/reassign` | 显式指定接管节点补算某切片 |
+| POST | `/jobs/{id}/cancel` | 按作业号取消：归并端立即停服并清理，向所有收到过分配的节点下发清理（不等待掉线节点） |
+| GET  | `/jobs/{id}/cleanup` | 回收进度：仍待清理/已确认的节点，全部清空后 `recycled=true` |
 | GET  | `/jobs/{id}/partitions` | 全部分区汇总（齐片分区返回站点计数，未齐列缺失） |
 | GET  | `/jobs/{id}/partitions/{p}` | 单个分区结果 |
 | GET  | `/jobs/{id}` | 作业总览：各槽位状态、attempt、服务节点 |
 
-Map 节点另有 `/internal/assign|map|commit|invalidate|shards...` 内部接口与
-`/fault`、`/health`、`/status` 接口，供协调者调用。
+Map 节点另有 `/internal/assign|map|commit|invalidate|jobs/{id}/cleanup|shards...`
+内部接口与 `/fault`、`/health`、`/status` 接口，供协调者调用。
 
 ## 典型恢复流程
 
@@ -103,6 +106,21 @@ Map 节点另有 `/internal/assign|map|commit|invalidate|shards...` 内部接口
   -> POST /jobs/{id}/recover                         # 其他节点按原切片补算并拉回
   -> GET  /jobs/{id}/partitions                      # 已齐分区照常返回汇总
 ```
+
+## 典型取消回收流程（误投网关日志）
+
+```text
+POST /jobs/{id}/cancel                               # 受理即停服，归并端立即清空本地副本
+  -> 归并端分区结果/新 map/commit/pull/recover 一律 410 JobCancelled
+  -> 向所有“发过切片分配”的 Map 节点下发清理（含未应答的分配）
+  -> 掉线节点不等待：GET /jobs/{id}/cleanup 中状态为 pending
+POST /nodes/mapnode2/fault {"online": true}          # 掉线节点重新上线，自动补清
+GET  /jobs/{id}/cleanup                              # pending 清空，state=recycled
+POST /jobs/{id}/cancel                               # 重复取消幂等，沿用原进度
+```
+
+节点侧在确认清理后写入作业墓碑：此后任何迟到的同作业切片分配都返回 `410 Gone`，
+旧日志切片与 Shuffle 分片不会在节点上重新写入。
 
 ## 设计说明
 

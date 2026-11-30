@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Request
 
+from ..errors import Conflict
 from ..models import (
     FaultRequest,
     MapAttemptRequest,
     AssignSliceRequest,
+    JobCleanupRequest,
 )
 
 router = APIRouter()
@@ -59,6 +61,16 @@ def internal_commit(body: MapAttemptRequest, request: Request):
 @router.post("/internal/invalidate")
 def internal_invalidate(body: MapAttemptRequest, request: Request):
     return _node(request).invalidate(body.job_id, body.slice_id, body.attempt)
+
+
+@router.post("/internal/jobs/{job_id}/cleanup")
+def internal_cleanup(job_id: str, body: JobCleanupRequest, request: Request):
+    # 路径与 body 的作业号必须一致，防止误清
+    if body.job_id != job_id:
+        raise Conflict(
+            f"job_id mismatch: path={job_id} body={body.job_id}"
+        )
+    return _node(request).cleanup_job(job_id)
 
 
 @router.get("/internal/shards/{job_id}/{slice_id}/{attempt}/{partition}")

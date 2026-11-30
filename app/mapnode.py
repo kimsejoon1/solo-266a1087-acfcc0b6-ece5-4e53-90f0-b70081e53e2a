@@ -60,6 +60,9 @@ class MapNodeService:
         self._attempts: Dict[Tuple[str, str, int], _Attempt] = {}
         # (job_id, slice_id) -> 当前有效尝试编号
         self._current_attempt: Dict[Tuple[str, str], int] = {}
+        # 已按作业号清理过的作业墓碑：迟到的切片分配一律拒绝，
+        # 旧切片/分片永远不能在本节点重新写入
+        self._cleaned_jobs: set[str] = set()
 
     # ------------------------------------------------------------------
     def _require_online(self) -> None:
@@ -85,6 +88,13 @@ class MapNodeService:
     # ------------------------------------------------------------------
     def assign(self, req: AssignSliceRequest) -> dict:
         with self._lock:
+            # 墓碑优先：已按作业号回收的作业，迟到的切片分配直接拒绝，
+            # 旧日志切片与 Shuffle 分片不会在本节点重新写入
+            if req.job_id in self._cleaned_jobs:
+                raise Gone(
+                    f"job {req.job_id} has been cleaned up on node "
+                    f"{self.node_id}; late slice assignment rejected"
+                )
             self._require_online()
             key = (req.job_id, req.slice_id)
             current = self._current_attempt.get(key)
@@ -166,6 +176,33 @@ class MapNodeService:
                 "state": ATTEMPT_INVALID,
             }
 
+    def cleanup_job(self, job_id: str) -> dict:
+        """按作业号清掉本节点上该作业的全部日志切片与 Shuffle 分片。
+
+        清理幂等：重复调用只确认既有结果。清理后写入墓碑，迟到的切片
+        分配（assign）将被拒绝，旧切片不会重新写入本节点。
+        """
+        with self._lock:
+            self._require_online()
+            removed_attempts = [
+                key for key in self._attempts if key[0] == job_id
+            ]
+            removed_slices = [
+                key for key in self._current_attempt if key[0] == job_id
+            ]
+            for key in removed_attempts:
+                del self._attempts[key]
+            for key in removed_slices:
+                del self._current_attempt[key]
+            self._cleaned_jobs.add(job_id)
+            return {
+                "node_id": self.node_id,
+                "job_id": job_id,
+                "state": "confirmed",
+                "removed_attempts": len(removed_attempts),
+                "removed_slices": len(removed_slices),
+            }
+
     def fetch_shard(
         self, job_id: str, slice_id: str, attempt: int, partition: int
     ) -> ShardEnvelope:
@@ -214,6 +251,7 @@ class MapNodeService:
                 "online": self.online,
                 "attempts": len(self._attempts),
                 "slices": len(self._current_attempt),
+                "cleaned_jobs": len(self._cleaned_jobs),
             }
 
     @staticmethod

@@ -43,6 +43,19 @@ def job_overview(job_id: str, request: Request):
 
 
 # ---------------------------------------------------------------------------
+# 按作业号取消并回收各处副本
+# ---------------------------------------------------------------------------
+@router.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str, request: Request):
+    return _coord(request).cancel_job(job_id)
+
+
+@router.get("/jobs/{job_id}/cleanup")
+def cleanup_status(job_id: str, request: Request):
+    return _coord(request).cleanup_status(job_id)
+
+
+# ---------------------------------------------------------------------------
 # 分开触发 Map 计算 / 提交（可指定节点）
 # ---------------------------------------------------------------------------
 @router.post("/jobs/{job_id}/map")

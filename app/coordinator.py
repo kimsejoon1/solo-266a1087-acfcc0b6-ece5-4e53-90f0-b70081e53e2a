@@ -17,15 +17,20 @@ from __future__ import annotations
 import threading
 from typing import Dict, List, Optional, Tuple
 
-from .errors import Conflict, Gone, NotFound, ServiceUnavailable
+from .errors import ApiError, Conflict, Gone, JobCancelled, NotFound, ServiceUnavailable
 from .gateway import NodeGateway
 from .models import (
+    JOB_ACTIVE,
+    JOB_CANCELLING,
+    JOB_RECYCLED,
     SLOT_MISSING,
     SLOT_PUBLISHED,
     SLOT_REASSIGNED,
     AssignSliceRequest,
     BulkItem,
     BulkResponse,
+    CleanupNodeView,
+    CleanupStatus,
     JobCreateRequest,
     JobOverview,
     LogRecord,
@@ -85,9 +90,19 @@ class JobState:
     def __init__(self, job_id: str, num_partitions: int) -> None:
         self.job_id = job_id
         self.num_partitions = num_partitions
+        self.state: str = JOB_ACTIVE
         self.slices: Dict[str, SliceState] = {}
         # (slice_id, partition) -> slot
         self.slots: Dict[Tuple[str, int], ShardSlot] = {}
+        # 只要向某个 Map 节点下发过该作业的切片分配（即便没有应答），
+        # 就把节点登记在这里：取消时这些节点都必须清理
+        self.assigned_nodes: set[str] = set()
+        # 清理进度：已确认清理 / 仍待清理的节点
+        self.cleanup_confirmed: set[str] = set()
+        self.cleanup_pending: set[str] = set()
+        # 节点 -> 清理结果详情 / 待清理失败原因
+        self.cleanup_detail: Dict[str, dict] = {}
+        self.cleanup_pending_detail: Dict[str, dict] = {}
 
     def slot(self, slice_id: str, partition: int) -> ShardSlot:
         s = self.slots.get((slice_id, partition))
@@ -111,9 +126,51 @@ class CoordinatorService:
     # ==================================================================
     # 作业提交
     # ==================================================================
+    def _assign_slice(
+        self,
+        job: JobState,
+        node: str,
+        slice_id: str,
+        attempt: int,
+        records: List[LogRecord],
+        num_partitions: int,
+    ) -> None:
+        """下发切片分配。
+
+        **先登记节点再发请求**：只要向该节点发过该作业的切片分配，
+        即使调用失败/没有应答，节点也留在 ``assigned_nodes`` 中，
+        取消作业时照样对它执行清理。
+        """
+        job.assigned_nodes.add(node)
+        try:
+            self.gateway.assign(
+                node,
+                AssignSliceRequest(
+                    job_id=job.job_id,
+                    slice_id=slice_id,
+                    attempt=attempt,
+                    records=records,
+                    num_partitions=num_partitions,
+                ),
+            )
+        except ApiError:
+            # 下发失败：节点上可能已写入旧切片，登记保留以便取消时清理；
+            # 这里同时尽力即时清理，失败也不影响异常继续上抛
+            try:
+                self.gateway.cleanup_job(node, job.job_id)
+            except ApiError:
+                pass
+            raise
+
     def create_job(self, req: JobCreateRequest) -> dict:
         with self._lock:
             if req.job_id in self._jobs:
+                existing = self._jobs[req.job_id]
+                if existing.state != JOB_ACTIVE:
+                    raise Conflict(
+                        f"job '{req.job_id}' has been cancelled and its id "
+                        "cannot be reused"
+                    )
                 raise Conflict(f"job '{req.job_id}' already exists")
             unknown = [
                 n
@@ -124,36 +181,41 @@ class CoordinatorService:
                 raise NotFound(f"unknown map node(s): {', '.join(sorted(unknown))}")
 
             job = JobState(req.job_id, req.num_partitions)
-            for spec in req.slices:
-                if spec.slice_id in job.slices:
-                    raise Conflict(f"duplicate slice_id '{spec.slice_id}' in job")
-                node = spec.preferred_node or self._pick_node()
-                sl = SliceState(
-                    spec.slice_id, spec.records, node, req.num_partitions
-                )
-                job.slices[spec.slice_id] = sl
-
-                # 切片下发到 Map 节点（attempt=1）
-                self.gateway.assign(
-                    node,
-                    AssignSliceRequest(
-                        job_id=req.job_id,
-                        slice_id=spec.slice_id,
-                        attempt=1,
-                        records=spec.records,
-                        num_partitions=req.num_partitions,
-                    ),
-                )
-
-                # 该切片涉及的分区槽位（只建实际出现站点的分区，空分区无需分片）
-                touched = {
-                    partition_for_site(r.site, req.num_partitions)
-                    for r in spec.records
-                }
-                for p in touched:
-                    job.slots[(spec.slice_id, p)] = ShardSlot(
-                        spec.slice_id, p, node
+            try:
+                for spec in req.slices:
+                    if spec.slice_id in job.slices:
+                        raise Conflict(
+                            f"duplicate slice_id '{spec.slice_id}' in job"
+                        )
+                    node = spec.preferred_node or self._pick_node()
+                    sl = SliceState(
+                        spec.slice_id, spec.records, node, req.num_partitions
                     )
+                    job.slices[spec.slice_id] = sl
+
+                    # 切片下发到 Map 节点（attempt=1）；先登记节点再发请求
+                    self._assign_slice(
+                        job, node, spec.slice_id, 1,
+                        spec.records, req.num_partitions,
+                    )
+
+                    # 该切片涉及的分区槽位（只建实际出现站点的分区，空分区无需分片）
+                    touched = {
+                        partition_for_site(r.site, req.num_partitions)
+                        for r in spec.records
+                    }
+                    for p in touched:
+                        job.slots[(spec.slice_id, p)] = ShardSlot(
+                            spec.slice_id, p, node
+                        )
+            except ApiError:
+                # 部分切片已下发：作业不登记，尽力回收已触达节点上的副本
+                for node in job.assigned_nodes:
+                    try:
+                        self.gateway.cleanup_job(node, req.job_id)
+                    except ApiError:
+                        pass
+                raise
 
             self._jobs[req.job_id] = job
             return self.overview(req.job_id).model_dump()
@@ -173,6 +235,16 @@ class CoordinatorService:
             raise NotFound(f"job '{job_id}' not found")
         return job
 
+    def _require_active(self, job: JobState) -> None:
+        """取消受理后，归并端拒绝新的计算、提交、拉片、补算请求，
+        也不再提供该作业的分区结果。"""
+        if job.state != JOB_ACTIVE:
+            raise JobCancelled(
+                f"job '{job.job_id}' is {job.state}; partition results are "
+                "no longer served and new map/commit/pull/recompute "
+                "requests are rejected"
+            )
+
     # ==================================================================
     # 分开触发：Map 计算 / 提交（可指定节点）
     # ==================================================================
@@ -190,11 +262,13 @@ class CoordinatorService:
     def trigger_map(self, job_id: str, node_id: Optional[str]) -> BulkResponse:
         with self._lock:
             job = self._job(job_id)
+            self._require_active(job)
             return self._bulk(job, "map", node_id, self._do_map)
 
     def trigger_commit(self, job_id: str, node_id: Optional[str]) -> BulkResponse:
         with self._lock:
             job = self._job(job_id)
+            self._require_active(job)
             return self._bulk(job, "commit", node_id, self._do_commit)
 
     def _bulk(self, job, action, node_id, fn) -> BulkResponse:
@@ -240,6 +314,7 @@ class CoordinatorService:
     ) -> dict:
         with self._lock:
             job = self._job(job_id)
+            self._require_active(job)
             slot = job.slot(slice_id, partition)
 
             # 已持有：直接返回，不重复计数
@@ -289,6 +364,7 @@ class CoordinatorService:
         """尽力拉取当前所有缺失分片（节点掉线的会失败并保留为缺失）。"""
         with self._lock:
             job = self._job(job_id)
+            self._require_active(job)
             results: List[BulkItem] = []
             for (slice_id, partition), slot in sorted(job.slots.items()):
                 if slot.state == SLOT_PUBLISHED:
@@ -333,11 +409,14 @@ class CoordinatorService:
                 raise NotFound(f"unknown map node '{node_id}'")
             if online:
                 result = self.gateway.set_online(node_id, True)
-                # 节点重新上线：把掉线期间已被重分配的旧尝试补发作废，
-                # 保证迟到的旧分片永远不能发布。该节点可能是切片的原节点，
-                # 也可能是某次补算的中间节点，统一按“非当前服务节点上的
-                # 所有旧 attempt”处理。
+                # 节点重新上线：
+                # 1) 把掉线期间已被重分配的旧尝试补发作废，保证迟到的旧分片
+                #    永远不能发布。该节点可能是切片的原节点，也可能是某次
+                #    补算的中间节点，统一按“非当前服务节点上的所有旧 attempt”
+                #    处理。
                 for job in self._jobs.values():
+                    if job.state != JOB_ACTIVE:
+                        continue  # 取消作业走下面的补清流程
                     for sl in job.slices.values():
                         if sl.serving_node == node_id:
                             continue  # 当前仍由它服务，其 attempt 有效
@@ -348,6 +427,12 @@ class CoordinatorService:
                                 )
                             except ApiError:
                                 pass
+                # 2) 取消作业在掉线期间错过的清理，恢复上线时补清。
+                for job in self._jobs.values():
+                    if job.state == JOB_ACTIVE:
+                        continue
+                    if node_id in job.cleanup_pending:
+                        self._try_cleanup_node(job, node_id)
                 return result
             return self.gateway.set_online(node_id, False)
 
@@ -357,6 +442,7 @@ class CoordinatorService:
     def recover(self, job_id: str) -> dict:
         with self._lock:
             job = self._job(job_id)
+            self._require_active(job)
             actions: List[ReassignView] = []
 
             # 1. 找出仍缺、且原节点无法交付的分片，按切片分组
@@ -384,15 +470,9 @@ class CoordinatorService:
 
                 # 3. 按【原日志切片】在新节点上补算，attempt + 1
                 new_attempt = old_attempt + 1
-                self.gateway.assign(
-                    target,
-                    AssignSliceRequest(
-                        job_id=job_id,
-                        slice_id=slice_id,
-                        attempt=new_attempt,
-                        records=sl.records,  # 原切片，原样补算
-                        num_partitions=job.num_partitions,
-                    ),
+                self._assign_slice(
+                    job, target, slice_id, new_attempt,
+                    sl.records, job.num_partitions,  # 原切片，原样补算
                 )
                 self.gateway.map(
                     target, job_id, slice_id, new_attempt
@@ -453,6 +533,7 @@ class CoordinatorService:
         """显式把某切片的缺失分片交给指定（或自动挑选的）节点补算。"""
         with self._lock:
             job = self._job(job_id)
+            self._require_active(job)
             if slice_id not in job.slices:
                 raise NotFound(f"slice '{slice_id}' not found in job")
             sl = job.slices[slice_id]
@@ -485,12 +566,9 @@ class CoordinatorService:
                     sl.serving_node, job_id, slice_id, old_attempt
                 )
             new_attempt = old_attempt + 1
-            self.gateway.assign(
-                target,
-                AssignSliceRequest(
-                    job_id=job_id, slice_id=slice_id, attempt=new_attempt,
-                    records=sl.records, num_partitions=job.num_partitions,
-                ),
+            self._assign_slice(
+                job, target, slice_id, new_attempt,
+                sl.records, job.num_partitions,
             )
             self.gateway.map(target, job_id, slice_id, new_attempt)
             self.gateway.commit(target, job_id, slice_id, new_attempt)
@@ -506,12 +584,91 @@ class CoordinatorService:
             return {"job_id": job_id, "slice_id": slice_id, "slots": views}
 
     # ==================================================================
+    # 按作业号取消并回收各处副本
+    # ==================================================================
+    def cancel_job(self, job_id: str) -> dict:
+        """受理取消：归并端立即停止服务该作业，并向所有收到过切片分配
+        的 Map 节点下发清理。
+
+        取消**不等待**切片重分配应答，也不等待掉线节点恢复：掉线节点保留
+        在待清理集合中，等其经故障接口重新上线时补清。重复取消沿用原进度，
+        只对仍待清理的节点再试一次。
+        """
+        with self._lock:
+            job = self._job(job_id)
+            if job.state == JOB_ACTIVE:
+                job.state = JOB_CANCELLING
+                # 归并端清掉旧日志切片与已拉回的 Shuffle 分片
+                job.cleanup_pending = set(job.assigned_nodes)
+                job.cleanup_confirmed = set()
+                job.slices.clear()
+                job.slots.clear()
+
+            # 重复取消沿用原进度：只重试仍待清理的节点
+            for node in sorted(job.cleanup_pending):
+                self._try_cleanup_node(job, node)
+            if not job.cleanup_pending:
+                job.state = JOB_RECYCLED
+            return self.cleanup_status(job_id)
+
+    def _try_cleanup_node(self, job: JobState, node: str) -> None:
+        """尝试清理单个节点；掉线/不可达则保留在待清理集合，不阻塞受理。"""
+        try:
+            detail = self.gateway.cleanup_job(node, job.job_id)
+        except ApiError as exc:
+            # 节点掉线（503）或不可达：记录原因，等恢复上线时补清
+            job.cleanup_pending.add(node)
+            job.cleanup_pending_detail[node] = {
+                "error": type(exc).__name__, "message": exc.message,
+            }
+            return
+        job.cleanup_pending.discard(node)
+        job.cleanup_pending_detail.pop(node, None)
+        job.cleanup_confirmed.add(node)
+        job.cleanup_detail[node] = detail
+        if not job.cleanup_pending:
+            job.state = JOB_RECYCLED
+
+    def cleanup_status(self, job_id: str) -> dict:
+        """按作业号查询仍待清理的节点与整体回收进度。"""
+        with self._lock:
+            job = self._job(job_id)
+            recycled = (
+                job.state != JOB_ACTIVE and not job.cleanup_pending
+            )
+            nodes: List[CleanupNodeView] = []
+            for node in sorted(job.assigned_nodes):
+                if node in job.cleanup_pending:
+                    nodes.append(CleanupNodeView(
+                        node_id=node, state="pending",
+                        detail=job.cleanup_pending_detail.get(node),
+                    ))
+                else:
+                    nodes.append(CleanupNodeView(
+                        node_id=node, state="confirmed",
+                        detail=job.cleanup_detail.get(node),
+                    ))
+            status = CleanupStatus(
+                job_id=job.job_id,
+                state=JOB_RECYCLED if recycled else job.state,
+                recycled=recycled,
+                # 取消受理后归并端的旧日志切片和已拉分片已立即清空
+                coordinator_cleared=job.state != JOB_ACTIVE,
+                assigned_nodes=sorted(job.assigned_nodes),
+                pending_nodes=sorted(job.cleanup_pending),
+                confirmed_nodes=sorted(job.cleanup_confirmed),
+                nodes=nodes,
+            )
+            return status.model_dump()
+
+    # ==================================================================
     # 查询
     # ==================================================================
     def pending_recompute(self, job_id: str) -> dict:
         """列出待补算分片：仍缺 + 原节点无法交付。"""
         with self._lock:
             job = self._job(job_id)
+            self._require_active(job)
             pending: List[dict] = []
             for slot in sorted(job.slots.values(), key=lambda s: (s.slice_id, s.partition)):
                 if slot.state == SLOT_PUBLISHED:
@@ -538,6 +695,7 @@ class CoordinatorService:
     def partition_result(self, job_id: str, partition: int) -> PartitionResult:
         with self._lock:
             job = self._job(job_id)
+            self._require_active(job)
             if not 0 <= partition < job.num_partitions:
                 raise NotFound(
                     f"partition {partition} out of range "
@@ -583,6 +741,7 @@ class CoordinatorService:
             states = [s.state for s in job.slots.values()]
             return JobOverview(
                 job_id=job_id,
+                state=job.state,
                 num_partitions=job.num_partitions,
                 slices={sid: sl.serving_node for sid, sl in job.slices.items()},
                 total_slots=len(job.slots),

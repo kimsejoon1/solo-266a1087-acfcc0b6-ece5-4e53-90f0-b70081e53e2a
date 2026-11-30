@@ -35,6 +35,10 @@ class NodeGateway:
     ) -> dict:
         raise NotImplementedError
 
+    def cleanup_job(self, node_id: str, job_id: str) -> dict:
+        """按作业号清理节点上该作业的全部切片与分片。"""
+        raise NotImplementedError
+
     def fetch_shard(
         self, node_id: str, job_id: str, slice_id: str, attempt: int, partition: int
     ) -> ShardEnvelope:
@@ -73,6 +77,9 @@ class InProcessGateway(NodeGateway):
         self, node_id: str, job_id: str, slice_id: str, attempt: int
     ) -> dict:
         return self._node(node_id).invalidate(job_id, slice_id, attempt)
+
+    def cleanup_job(self, node_id: str, job_id: str) -> dict:
+        return self._node(node_id).cleanup_job(job_id)
 
     def fetch_shard(
         self, node_id: str, job_id: str, slice_id: str, attempt: int, partition: int
@@ -165,6 +172,13 @@ class HttpGateway(NodeGateway):
             node_id,
             "/internal/invalidate",
             {"job_id": job_id, "slice_id": slice_id, "attempt": attempt},
+        )
+
+    def cleanup_job(self, node_id: str, job_id: str) -> dict:
+        return self._post(
+            node_id,
+            f"/internal/jobs/{job_id}/cleanup",
+            {"job_id": job_id},
         )
 
     def fetch_shard(

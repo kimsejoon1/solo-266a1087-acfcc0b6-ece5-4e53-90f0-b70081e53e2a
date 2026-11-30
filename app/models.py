@@ -21,6 +21,11 @@ ATTEMPT_MAPPED = "mapped"       # 计算完成，等待提交
 ATTEMPT_COMMITTED = "committed"
 ATTEMPT_INVALID = "invalid"     # 被协调者作废
 
+# 作业生命周期状态
+JOB_ACTIVE = "active"                    # 正常作业
+JOB_CANCELLING = "cancelling"            # 已受理取消，仍有节点待清理
+JOB_RECYCLED = "recycled"                # 各处副本均已确认清空，回收完成
+
 
 # ---------------------------------------------------------------------------
 # 工具函数
@@ -116,6 +121,10 @@ class MapAttemptRequest(BaseModel):
     attempt: int
 
 
+class JobCleanupRequest(BaseModel):
+    job_id: str
+
+
 class ShardEnvelope(BaseModel):
     """Map 节点产出的一个 Shuffle 分片。"""
 
@@ -171,6 +180,7 @@ class PartitionResult(BaseModel):
 
 class JobOverview(BaseModel):
     job_id: str
+    state: str = JOB_ACTIVE
     num_partitions: int
     slices: Dict[str, str]
     total_slots: int
@@ -179,3 +189,20 @@ class JobOverview(BaseModel):
     reassigned: int
     partitions_complete: int
     slots: List[ShardSlotView]
+
+
+class CleanupNodeView(BaseModel):
+    node_id: str
+    state: str  # pending | confirmed
+    detail: Any = None
+
+
+class CleanupStatus(BaseModel):
+    job_id: str
+    state: str
+    recycled: bool
+    coordinator_cleared: bool
+    assigned_nodes: List[str]
+    pending_nodes: List[str]
+    confirmed_nodes: List[str]
+    nodes: List[CleanupNodeView]

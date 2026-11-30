@@ -34,3 +34,10 @@ class Gone(ApiError):
     """尝试已作废（stale map attempt）。"""
 
     status_code = 410
+
+
+class JobCancelled(ApiError):
+    """作业已按作业号取消：归并端不再提供其分区结果，
+    且拒绝新的计算、提交、拉片、补算等数据面请求。"""
+
+    status_code = 410

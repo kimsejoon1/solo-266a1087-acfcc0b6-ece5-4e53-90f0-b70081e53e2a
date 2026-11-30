@@ -181,6 +181,38 @@ def run_drill(api) -> None:
     assert totals == expected, f"汇总结果不正确: {totals} != {expected}"
     print("校验通过 ✓")
 
+    # 11. 误投网关日志：按作业号取消并回收各处副本
+    banner("11. 误投日志：按作业号取消，清理归并端与各 Map 节点副本")
+    # 先让 mapnode2 掉线，验证取消不等待掉线节点
+    show(api.call("POST", "/api/v1/nodes/mapnode2/fault",
+                  json={"online": False}))
+    cancel = api.call("POST", f"/api/v1/jobs/{JOB_ID}/cancel", json={})
+    show(cancel)
+    assert cancel["coordinator_cleared"] is True
+    assert "mapnode2" in cancel["pending_nodes"]
+    assert cancel["recycled"] is False
+
+    # 受理后归并端停服并拒绝新的数据面请求（410）
+    def _expect_gone(method, path):
+        try:
+            api.call(method, path, json={})
+        except RuntimeError as exc:
+            assert "410" in str(exc), exc
+            print(f"{method} {path} -> 410 已拒绝 ✓")
+
+    _expect_gone("GET", f"/api/v1/jobs/{JOB_ID}/partitions")
+    _expect_gone("POST", f"/api/v1/jobs/{JOB_ID}/map")
+    _expect_gone("POST", f"/api/v1/jobs/{JOB_ID}/pull-all")
+
+    # 12. 查询仍待清理的节点；掉线节点上线后补清，全部确认后回收完成
+    banner("12. 待清理节点查询 + 掉线节点重新上线补清")
+    show(api.call("GET", f"/api/v1/jobs/{JOB_ID}/cleanup"))
+    api.call("POST", "/api/v1/nodes/mapnode2/fault", json={"online": True})
+    done = api.call("GET", f"/api/v1/jobs/{JOB_ID}/cleanup")
+    show(done)
+    assert done["recycled"] is True and done["pending_nodes"] == []
+    print("各处副本均已清空，回收完成 ✓")
+
     banner("演练完成")
 
 
